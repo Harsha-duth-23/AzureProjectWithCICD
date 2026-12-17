@@ -1,0 +1,7 @@
+# Copy the actual non-secret values from your previous PROD variable group.
+# Do not commit passwords, storage keys or connection secrets here.
+variables:
+  DataFactory: REPLACE_WITH_PROD_DATA_FACTORY
+  ResourceGroup: REPLACE_WITH_PROD_RESOURCE_GROUP
+  SubscriptionId: REPLACE_WITH_PROD_SUBSCRIPTION_ID
+  Location: canadacentral

@@ -1,0 +1,114 @@
+# Main orchestrator: build once, deploy the same artifact to DEV and PROD.
+trigger:
+  branches:
+    include:
+    - main
+
+pool:
+  vmImage: ubuntu-latest
+
+parameters:
+# Automatic main-branch runs deploy to DEV only.
+# Select prod manually to promote through DEV and then PROD.
+- name: releaseTarget
+  displayName: Select release target
+  type: string
+  default: dev
+  values:
+  - dev
+  - prod
+- name: nodeVersion
+  displayName: Node.js version
+  type: string
+  default: '22.x'
+- name: runDevSmokeTest
+  displayName: Run a DEV smoke-test pipeline after deployment
+  type: boolean
+  default: false
+- name: devSmokeTestPipeline
+  displayName: Name of the existing DEV smoke-test ADF pipeline
+  type: string
+  default: ADF_CICD_SmokeTest
+
+stages:
+- stage: BuildARMTemplate
+  displayName: Build ARM Template
+  variables:
+  - template: config/dev.yml
+  jobs:
+  - job: BuildARM
+    displayName: Validate and export ADF
+    steps:
+    - checkout: self
+      clean: true
+    - template: ci_build.yml
+      parameters:
+        DataFactory: $(DataFactory)
+        ResourceGroup: $(ResourceGroup)
+        SubscriptionId: $(SubscriptionId)
+        NodeVersion: ${{ parameters.nodeVersion }}
+
+# Approval checks on the existing service connection still apply.
+# Re-create any former variable-group approval checks on the environment.
+# Create and authorize the 'dev' environment for deployment history.
+- stage: DeployToDEV
+  displayName: Deploy to DEV
+  dependsOn: BuildARMTemplate
+  condition: succeeded()
+  variables:
+  - template: config/dev.yml
+  jobs:
+  - deployment: DeployToDEV
+    displayName: Deploy to DEV
+    environment: dev
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none # The shared CD template downloads the artifact explicitly.
+          - checkout: self
+            clean: true
+          - template: cd_deploy.yml
+            parameters:
+              AzureResourceManagerConnection: srv-cnt-rg-data-demos
+              DataFactory: $(DataFactory)
+              ResourceGroup: $(ResourceGroup)
+              SubscriptionId: $(SubscriptionId)
+              Environment: dev
+              Location: $(Location)
+              RunSmokeTest: ${{ parameters.runDevSmokeTest }}
+              SmokeTestPipeline: ${{ parameters.devSmokeTestPipeline }}
+
+# Configure manual approvals in Pipelines > Environments > prod > Approvals and checks.
+# A failed DEV deployment or enabled DEV smoke test prevents promotion.
+- stage: DeployToPROD
+  displayName: Deploy to Production
+  dependsOn: DeployToDEV
+  # Only promote a successful DEV release from the main branch.
+  condition: |
+    and(
+      succeeded(),
+      eq('${{ parameters.releaseTarget }}', 'prod'),
+      eq(variables['Build.SourceBranch'], 'refs/heads/main')
+    )
+  variables:
+  - template: config/prod.yml
+  jobs:
+  - deployment: DeployToPROD
+    displayName: Deploy to Production
+    environment: prod
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none
+          - checkout: self
+            clean: true
+          - template: cd_deploy.yml
+            parameters:
+              AzureResourceManagerConnection: srv-cnt-rg-data-demos
+              DataFactory: $(DataFactory)
+              ResourceGroup: $(ResourceGroup)
+              SubscriptionId: $(SubscriptionId)
+              Environment: prod
+              Location: $(Location)

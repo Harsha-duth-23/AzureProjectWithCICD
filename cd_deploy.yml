@@ -1,0 +1,240 @@
+# Reusable CD steps for DEV and PROD. Target factories must already exist.
+parameters:
+- name: AzureResourceManagerConnection
+  type: string
+- name: DataFactory
+  type: string
+- name: ResourceGroup
+  type: string
+- name: SubscriptionId
+  type: string
+- name: Environment
+  type: string
+  values:
+  - dev
+  - prod
+- name: Location
+  type: string
+  default: canadacentral
+- name: RunSmokeTest
+  type: boolean
+  default: false
+- name: SmokeTestPipeline
+  type: string
+  default: ADF_CICD_SmokeTest
+
+steps:
+- task: DownloadPipelineArtifact@2
+  displayName: Download ARM template artifact
+  inputs:
+    buildType: current
+    artifactName: ArmTemplate
+    targetPath: $(Pipeline.Workspace)/ArmTemplate
+
+# Confirm the target and parameter file agree before touching triggers.
+# Prefer Microsoft's V2 trigger script when it is present in the artifact;
+# otherwise use the generated script already used by the original pipeline.
+- task: AzurePowerShell@5
+  displayName: Check deployment target and capture trigger states
+  inputs:
+    azureSubscription: ${{ parameters.AzureResourceManagerConnection }}
+    ScriptType: InlineScript
+    Inline: |
+      $ErrorActionPreference = 'Stop'
+
+      foreach ($name in @('TARGET_SUBSCRIPTION', 'TARGET_RG', 'TARGET_FACTORY')) {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ([string]::IsNullOrWhiteSpace($value) -or $value.StartsWith('REPLACE_WITH_') -or $value.StartsWith('$(')) {
+          throw "Fill in the environment configuration before deploying: $name."
+        }
+      }
+      if ((Get-AzContext).Subscription.Id -ne $env:TARGET_SUBSCRIPTION) {
+        throw 'The service connection subscription does not match SubscriptionId.'
+      }
+
+      $null = Get-AzDataFactoryV2 -ResourceGroupName $env:TARGET_RG -Name $env:TARGET_FACTORY -ErrorAction Stop
+      $arm = Get-Content -LiteralPath $env:ARM_FILE -Raw | ConvertFrom-Json
+      $params = Get-Content -LiteralPath $env:PARAM_FILE -Raw | ConvertFrom-Json
+
+      if (-not $arm.parameters.factoryName) {
+        throw 'Expected factoryName parameter is missing from the ARM template.'
+      }
+      if ($params.parameters.factoryName.value -ne $env:TARGET_FACTORY) {
+        throw 'factoryName in the environment parameter file does not match the target DataFactory variable.'
+      }
+
+      $script = @(
+        (Join-Path $env:ARTIFACT_DIR 'PrePostDeploymentScript.Ver2.ps1'),
+        (Join-Path $env:ARTIFACT_DIR 'PrePostDeploymentScript.ps1')
+      ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+      if (-not $script) { throw 'Pre/post-deployment script not found.' }
+
+      # Verify that the selected script accepts the parameters we intend to use.
+      $tokens = $null
+      $errors = $null
+      $ast = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
+      if ($errors.Count -gt 0) { throw 'Pre/post-deployment script has syntax errors.' }
+      $parameterNames = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+      foreach ($required in @('ArmTemplate','ArmTemplateParameters','ResourceGroupName','DataFactoryName','PreDeployment','DeleteDeployment')) {
+        if ($parameterNames -notcontains $required) {
+          throw "Generated script does not support $required. Use a compatible ADF utility/script version."
+        }
+      }
+      Write-Host "##vso[task.setvariable variable=ADFPrePostScript]$script"
+
+      # Store only trigger names and runtime states, not resource secrets.
+      $states = @(Get-AzDataFactoryV2Trigger -ResourceGroupName $env:TARGET_RG -DataFactoryName $env:TARGET_FACTORY |
+        Select-Object Name, RuntimeState)
+      $snapshot = [ordered]@{
+        subscriptionId = $env:TARGET_SUBSCRIPTION
+        resourceGroup = $env:TARGET_RG
+        dataFactory = $env:TARGET_FACTORY
+        capturedUtc = (Get-Date).ToUniversalTime().ToString('o')
+        triggers = $states
+      }
+      New-Item -Path $env:SNAPSHOT_DIR -ItemType Directory -Force | Out-Null
+      $snapshot | ConvertTo-Json -Depth 8 |
+        Set-Content -LiteralPath (Join-Path $env:SNAPSHOT_DIR 'trigger-state.json') -Encoding utf8
+      Write-Host "Captured $($states.Count) trigger state(s). No triggers have been changed."
+    azurePowerShellVersion: LatestVersion
+    pwsh: true
+    errorActionPreference: stop
+  env:
+    TARGET_SUBSCRIPTION: ${{ parameters.SubscriptionId }}
+    TARGET_RG: ${{ parameters.ResourceGroup }}
+    TARGET_FACTORY: ${{ parameters.DataFactory }}
+    ARTIFACT_DIR: $(Pipeline.Workspace)/ArmTemplate
+    ARM_FILE: $(Pipeline.Workspace)/ArmTemplate/ARMTemplateForFactory.json
+    PARAM_FILE: $(Build.Repository.LocalPath)/cicd/ARMParams/${{ parameters.Environment }}.json
+    SNAPSHOT_DIR: $(Pipeline.Workspace)/trigger-state-${{ parameters.Environment }}
+
+- task: PublishPipelineArtifact@1
+  displayName: Save trigger states for controlled recovery
+  inputs:
+    targetPath: $(Pipeline.Workspace)/trigger-state-${{ parameters.Environment }}
+    artifact: TriggerState-${{ parameters.Environment }}-$(System.StageAttempt)-$(System.JobAttempt)
+    publishLocation: pipeline
+
+# Validate the environment-specific ARM deployment before stopping triggers.
+- task: AzureResourceManagerTemplateDeployment@3
+  displayName: Validate ARM deployment
+  inputs:
+    deploymentScope: Resource Group
+    azureResourceManagerConnection: ${{ parameters.AzureResourceManagerConnection }}
+    subscriptionId: ${{ parameters.SubscriptionId }}
+    action: Create Or Update Resource Group
+    resourceGroupName: ${{ parameters.ResourceGroup }}
+    location: ${{ parameters.Location }}
+    templateLocation: Linked artifact
+    csmFile: $(Pipeline.Workspace)/ArmTemplate/ARMTemplateForFactory.json
+    csmParametersFile: $(Build.Repository.LocalPath)/cicd/ARMParams/${{ parameters.Environment }}.json
+    deploymentMode: Validation
+
+- task: AzurePowerShell@5
+  displayName: Stop ADF triggers before deployment
+  inputs:
+    azureSubscription: ${{ parameters.AzureResourceManagerConnection }}
+    ScriptType: InlineScript
+    Inline: |
+      $ErrorActionPreference = 'Stop'
+      if ((Get-AzContext).Subscription.Id -ne $env:TARGET_SUBSCRIPTION) {
+        throw 'Unexpected Azure subscription.'
+      }
+
+      # Flag that this step may have changed trigger states, even if it fails.
+      Write-Host '##vso[task.setvariable variable=ADFTriggersMayBeStopped]true'
+      & $env:PREPOST_SCRIPT -ArmTemplate $env:ARM_FILE -ArmTemplateParameters $env:PARAM_FILE -ResourceGroupName $env:TARGET_RG -DataFactoryName $env:TARGET_FACTORY -PreDeployment $true -DeleteDeployment $false
+    azurePowerShellVersion: LatestVersion
+    pwsh: true
+    errorActionPreference: stop
+  env:
+    PREPOST_SCRIPT: $(ADFPrePostScript)
+    TARGET_SUBSCRIPTION: ${{ parameters.SubscriptionId }}
+    TARGET_RG: ${{ parameters.ResourceGroup }}
+    TARGET_FACTORY: ${{ parameters.DataFactory }}
+    ARM_FILE: $(Pipeline.Workspace)/ArmTemplate/ARMTemplateForFactory.json
+    PARAM_FILE: $(Build.Repository.LocalPath)/cicd/ARMParams/${{ parameters.Environment }}.json
+
+- task: AzureResourceManagerTemplateDeployment@3
+  displayName: Deploy ADF ARM template
+  inputs:
+    deploymentScope: Resource Group
+    azureResourceManagerConnection: ${{ parameters.AzureResourceManagerConnection }}
+    subscriptionId: ${{ parameters.SubscriptionId }}
+    action: Create Or Update Resource Group
+    resourceGroupName: ${{ parameters.ResourceGroup }}
+    location: ${{ parameters.Location }}
+    templateLocation: Linked artifact
+    csmFile: $(Pipeline.Workspace)/ArmTemplate/ARMTemplateForFactory.json
+    csmParametersFile: $(Build.Repository.LocalPath)/cicd/ARMParams/${{ parameters.Environment }}.json
+    deploymentMode: Incremental
+
+# Never run destructive post-deployment cleanup against a failed ARM deployment.
+- task: AzurePowerShell@5
+  displayName: Restart triggers and perform post-deployment cleanup
+  condition: succeeded()
+  inputs:
+    azureSubscription: ${{ parameters.AzureResourceManagerConnection }}
+    ScriptType: InlineScript
+    Inline: |
+      $ErrorActionPreference = 'Stop'
+      if ((Get-AzContext).Subscription.Id -ne $env:TARGET_SUBSCRIPTION) {
+        throw 'Unexpected Azure subscription.'
+      }
+      & $env:PREPOST_SCRIPT -ArmTemplate $env:ARM_FILE -ArmTemplateParameters $env:PARAM_FILE -ResourceGroupName $env:TARGET_RG -DataFactoryName $env:TARGET_FACTORY -PreDeployment $false -DeleteDeployment $false
+      Write-Host '##vso[task.setvariable variable=ADFTriggersMayBeStopped]false'
+    azurePowerShellVersion: LatestVersion
+    pwsh: true
+    errorActionPreference: stop
+  env:
+    PREPOST_SCRIPT: $(ADFPrePostScript)
+    TARGET_SUBSCRIPTION: ${{ parameters.SubscriptionId }}
+    TARGET_RG: ${{ parameters.ResourceGroup }}
+    TARGET_FACTORY: ${{ parameters.DataFactory }}
+    ARM_FILE: $(Pipeline.Workspace)/ArmTemplate/ARMTemplateForFactory.json
+    PARAM_FILE: $(Build.Repository.LocalPath)/cicd/ARMParams/${{ parameters.Environment }}.json
+
+# Optional: invoke a small, safe, pre-existing DEV-only pipeline.
+# Leave disabled until you create/identify a pipeline that needs no inputs.
+- ${{ if and(eq(parameters.Environment, 'dev'), eq(parameters.RunSmokeTest, true)) }}:
+  - task: AzurePowerShell@5
+    displayName: Execute DEV smoke test and wait for result
+    timeoutInMinutes: 20
+    inputs:
+      azureSubscription: ${{ parameters.AzureResourceManagerConnection }}
+      ScriptType: InlineScript
+      Inline: |
+        $ErrorActionPreference = 'Stop'
+        if ((Get-AzContext).Subscription.Id -ne $env:TARGET_SUBSCRIPTION) {
+          throw 'Unexpected Azure subscription.'
+        }
+        $runId = Invoke-AzDataFactoryV2Pipeline -ResourceGroupName $env:TARGET_RG -DataFactoryName $env:TARGET_FACTORY -PipelineName $env:SMOKE_PIPELINE
+        Write-Host "Smoke-test run ID: $runId"
+        $deadline = (Get-Date).AddMinutes(15)
+        while ((Get-Date) -lt $deadline) {
+          $run = Get-AzDataFactoryV2PipelineRun -ResourceGroupName $env:TARGET_RG -DataFactoryName $env:TARGET_FACTORY -PipelineRunId $runId
+          Write-Host "Smoke-test status: $($run.Status)"
+          if ($run.Status -eq 'Succeeded') { return }
+          if ($run.Status -in @('Failed', 'Cancelled', 'Canceled')) {
+            throw "DEV smoke test ended with status $($run.Status)."
+          }
+          Start-Sleep -Seconds 15
+        }
+        throw "DEV smoke test timed out. Review ADF run $runId; it may still be running."
+      azurePowerShellVersion: LatestVersion
+      pwsh: true
+      errorActionPreference: stop
+    env:
+      TARGET_SUBSCRIPTION: ${{ parameters.SubscriptionId }}
+      TARGET_RG: ${{ parameters.ResourceGroup }}
+      TARGET_FACTORY: ${{ parameters.DataFactory }}
+      SMOKE_PIPELINE: ${{ parameters.SmokeTestPipeline }}
+
+# Deliberate manual recovery rather than blindly restarting triggers after
+# a partial deployment. This emits a visible pipeline warning, not an email.
+- bash: |
+    echo "##vso[task.logissue type=warning]ADF deployment failed after trigger changes may have begun."
+    echo "Review the TriggerState artifact, verify the target factory is consistent, and restore only the appropriate triggers."
+    echo "Do not manually promote this release to PROD until the issue is resolved."
+  displayName: Warn that trigger recovery may be required
+  condition: and(failed(), eq(variables['ADFTriggersMayBeStopped'], 'true'))

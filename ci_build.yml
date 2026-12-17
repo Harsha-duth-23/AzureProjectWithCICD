@@ -1,0 +1,96 @@
+# Reusable CI steps. Assumes package.json and ADF JSON files are at repository root.
+parameters:
+- name: DataFactory
+  type: string
+- name: ResourceGroup
+  type: string
+- name: SubscriptionId
+  type: string
+- name: NodeVersion
+  type: string
+  default: '22.x'
+
+steps:
+- task: UseNode@1
+  displayName: Install Node.js
+  inputs:
+    version: ${{ parameters.NodeVersion }}
+
+# Use a lockfile for repeatable dependencies where available.
+- bash: |
+    set -euo pipefail
+    if [[ ! -f package.json ]]; then
+      echo "##vso[task.logissue type=error]package.json is missing at the repository root."
+      exit 1
+    fi
+
+    if [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then
+      npm ci
+    else
+      echo "##vso[task.logissue type=warning]No npm lockfile found. Commit package-lock.json for reproducible builds."
+      npm install
+    fi
+  displayName: Install npm dependencies
+  workingDirectory: $(Build.Repository.LocalPath)
+
+# Export already performs ADF validation, so no duplicate validate command.
+- bash: |
+    set -euo pipefail
+
+    for name in ADF_NAME RESOURCE_GROUP SUBSCRIPTION_ID; do
+      value="${!name}"
+      if [[ -z "$value" || "$value" == '$('* || "$value" == REPLACE_WITH_* ]]; then
+        echo "##vso[task.logissue type=error]Missing pipeline configuration: $name"
+        exit 1
+      fi
+    done
+
+    if [[ ! "$SUBSCRIPTION_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+      echo "##vso[task.logissue type=error]SubscriptionId must be a valid Azure subscription GUID."
+      exit 1
+    fi
+
+    factory_id="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.DataFactory/factories/$ADF_NAME"
+
+    npm run build export "$BUILD_REPOSITORY_LOCALPATH" "$factory_id" ArmTemplate
+  displayName: Validate ADF and generate ARM template
+  workingDirectory: $(Build.Repository.LocalPath)
+  env:
+    ADF_NAME: ${{ parameters.DataFactory }}
+    RESOURCE_GROUP: ${{ parameters.ResourceGroup }}
+    SUBSCRIPTION_ID: ${{ parameters.SubscriptionId }}
+
+# Fail before publishing if the required deployment files are missing or invalid.
+- bash: |
+    set -euo pipefail
+    python3 - <<'PY'
+    import json
+    from pathlib import Path
+
+    root = Path.cwd()
+    output = root / "ArmTemplate"
+    for path in (
+        output / "ARMTemplateForFactory.json",
+        root / "cicd" / "ARMParams" / "dev.json",
+        root / "cicd" / "ARMParams" / "prod.json",
+    ):
+        with path.open(encoding="utf-8-sig") as f:
+            json.load(f)
+        print(f"Verified {path.relative_to(root)}")
+
+    scripts = (
+        output / "PrePostDeploymentScript.Ver2.ps1",
+        output / "PrePostDeploymentScript.ps1",
+    )
+    if not any(p.is_file() and p.stat().st_size > 0 for p in scripts):
+        raise SystemExit("Generated pre/post-deployment script is missing.")
+    PY
+  displayName: Verify generated ARM files and environment parameters
+  workingDirectory: $(Build.Repository.LocalPath)
+
+- task: PublishPipelineArtifact@1
+  displayName: Publish ARM template artifact
+  inputs:
+    targetPath: $(Build.Repository.LocalPath)/ArmTemplate
+    artifact: ArmTemplate
+    publishLocation: pipeline

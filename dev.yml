@@ -1,0 +1,7 @@
+# Copy the actual non-secret values from your previous DEV variable group.
+# Do not commit passwords, storage keys or connection secrets here.
+variables:
+  DataFactory: REPLACE_WITH_DEV_DATA_FACTORY
+  ResourceGroup: REPLACE_WITH_DEV_RESOURCE_GROUP
+  SubscriptionId: REPLACE_WITH_DEV_SUBSCRIPTION_ID
+  Location: canadacentral
