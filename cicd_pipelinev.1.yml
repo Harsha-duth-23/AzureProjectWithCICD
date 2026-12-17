@@ -1,0 +1,72 @@
+trigger:
+- main
+
+pool:
+  vmImage: "ubuntu-latest"
+
+stages:
+
+# Build ARM Template
+- stage: BuildARMTemplate
+  displayName: "Build ARM Template"
+
+  variables:
+  - group: vargrp-data-demo-dev
+
+  jobs:
+  - job: BuildARM
+    displayName: "Build ARM"
+    steps:
+    - template: ci_build.yml
+      parameters:
+        DataFactory: $(DataFactory)
+        ResourceGroup: $(ResourceGroup)
+        SubscriptionId: $(SubscriptionId)
+
+
+# DEPLOY TO DEV
+- stage: DeployToDEV
+  dependsOn: BuildARMTemplate
+  condition: succeeded()
+  displayName: "Deploy To DEV"
+
+  variables:
+  - group: vargrp-data-demo-dev
+
+  jobs:
+  - job: DeployToDEV
+    displayName: "Deploy To DEV"
+    steps:
+    - template: cd_deploy.yml
+      parameters:
+        AzureResourceManagerConnection: srv-cnt-rg-data-demos
+        DataFactory: $(DataFactory)
+        SubscriptionId: $(SubscriptionId)
+        ResourceGroup: $(ResourceGroup)
+        Environment: dev
+
+# DEPLOY TO PD (Production) With Approval Gate
+- stage: DeployToPROD
+  dependsOn: DeployToDEV
+  condition: succeeded()
+  displayName: "Deploy To Production"
+
+  variables:
+  - group: vargrp-data-demo-prod
+
+  jobs:
+  - deployment: DeployToPROD
+    displayName: "Deploy To Production"
+    environment: 'prod' # This links to the Environment in Pipelines > Environments
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+          - template: cd_deploy.yml
+            parameters:
+              AzureResourceManagerConnection: srv-cnt-rg-data-demos
+              DataFactory: $(DataFactory)
+              SubscriptionId: $(SubscriptionId)
+              ResourceGroup: $(ResourceGroup)
+              Environment: prod
